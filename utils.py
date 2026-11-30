@@ -10,6 +10,14 @@ import pdb
 import shutil
 
 
+def set_seed(seed):
+    import random
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
 class UnNormalizer:
     def __init__(self, mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]):
         self.mean = mean
@@ -96,7 +104,7 @@ def accuracy(output, target, topk=(1,)):
 
     res = []
     for k in topk:
-        correct_k = correct[:k].view(-1).float().sum(0)
+        correct_k = correct[:k].reshape(-1).float().sum(0)  # .view fails on non-contiguous in torch>=1.x
         res.append(correct_k.mul_(100.0 / batch_size))
     return res
 
@@ -110,7 +118,7 @@ def per_class_avg_accuracy(output, target, classes, topk=(1,)):
     correct = pred.eq(target.view(1, -1).expand_as(pred))
     res = []
     for k in topk:
-        correct_k = correct[:k].view(-1).float()
+        correct_k = correct[:k].reshape(-1).float()
         res_c = []
         for c in range(classes):
             pos_c = target == c

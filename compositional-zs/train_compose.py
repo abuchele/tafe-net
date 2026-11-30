@@ -30,7 +30,7 @@ def parse_args():
     parser.add_argument('--data-root', default='data/compositional-zs',
                         type=str, help='path to the data and split info')
     parser.add_argument('--feat-name', type=str, default='resnet101',
-                        choices=['resnet101', 'resnet50',
+                        choices=['resnet18', 'resnet101', 'resnet50',
                                  'dla34', 'dla102'],
                         help='base feature architecture')
     parser.add_argument('--emb-dim', type=int, default=600,
@@ -70,7 +70,11 @@ def parse_args():
                         help='total number of training epochs')
     parser.add_argument('--step-ratio', default=0.1, type=float,
                         help='step ratio')
+    parser.add_argument('--seed', type=int, default=None,
+                        help='random seed (default: unseeded, as released)')
     args = parser.parse_args()
+    if args.seed is not None:
+        set_seed(args.seed)
 
     args.triple = True if args.dataset == 'stanfordvrd' else False
     # save directory
@@ -143,9 +147,8 @@ def run_training(args):
         logging.info('=> loading checkpoint `{}`'.format(args.resume))
         checkpoint = torch.load(args.resume)
         args.start_epoch = checkpoint['epoch']
-        best_prec1 = checkpoint['best_prec1']
-        best_prec2 = checkpoint['best_prec2']
-        best_prec3 = checkpoint['best_prec3']
+        # 'best_ap' holds the best AP; 'best_prec*' hold the latest epoch's precisions
+        best_prec1 = checkpoint['best_ap']
         model.load_state_dict(checkpoint['state_dict'])
         logging.info('=> loaded checkpoint `{}` (epoch: {})'.format(
             args.resume, checkpoint['epoch']))

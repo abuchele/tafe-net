@@ -62,7 +62,30 @@ def parse_args():
                         help='high thresholds')
     parser.add_argument('--beta', type=float, default=1,
                         help='coefficient for the embedding loss')
+    parser.add_argument('--att-key', default='auto', choices=['auto', 'att', 'original_att'],
+                        help="class attribute matrix: auto = released behaviour (original_att if present)")
+    parser.add_argument('--loss', default='logits', choices=['logits', 'bce'],
+                        help="logits = released behaviour: BCEWithLogitsLoss on the model's already-sigmoided output "
+                             "(double sigmoid); bce = BCELoss on the sigmoid output, as compositional-zs does")
+    parser.add_argument('--feat-norm', default='none', choices=['none', 'l2'],
+                        help='none = released behaviour (raw res101 features); l2 = L2-normalise each feature vector')
+    parser.add_argument('--class-desc', default='att', choices=['att', 'att+glove'],
+                        help='class description: attributes only (released) or attributes + GloVe class-name embedding')
+    parser.add_argument('--glove-path', default='data/raw/glove/glove.6B.300d.txt', type=str,
+                        help='GloVe file used by --class-desc att+glove')
+    parser.add_argument('--protocol', default='test', choices=['test', 'val'],
+                        help='test = released splits; val = train on train_loc classes (80%% of samples), evaluate on '
+                             'held-out seen samples + val_loc classes (never touches test classes); for choosing '
+                             'GZSL calibration')
+    parser.add_argument('--lite-data', action='store_true',
+                        help='fast data path: the loader returns only (feature, class index) and the class-attribute '
+                             'table is read once on the device; same values as the default path, far less CPU work '
+                             'when there are many classes (SUN)')
+    parser.add_argument('--seed', type=int, default=None,
+                        help='random seed (default: unseeded, as released)')
     args = parser.parse_args()
+    if args.seed is not None:
+        set_seed(args.seed)
 
     # save directory
     args.save_path = join(
@@ -78,6 +101,11 @@ def parse_args():
 
     save_args(args)
     return args
+
+
+def zs_kwargs(args):
+    return dict(att_key=args.att_key, feat_norm=args.feat_norm, class_desc=args.class_desc,
+                glove_path=args.glove_path, protocol=args.protocol, lite=args.lite_data)
 
 
 def main():
@@ -144,7 +172,7 @@ def run_training(args):
     logging.info('loading the {} dataset'.format(args.dataset))
     args.data_path = join(args.data_root, args.dataset)
     logging.info('start creating train loader ...')
-    trainset = ZSData(root=args.data_path, subset='train')
+    trainset = ZSData(**zs_kwargs(args), root=args.data_path, subset='train')
 
     train_loader = torch.utils.data.DataLoader(
         trainset, batch_size=args.batch_size, shuffle=True,
@@ -153,26 +181,26 @@ def run_training(args):
     # using the validation set
     logging.info('start creating test loader ...')
     if args.gzsl:
-        testset_unseen = ZSData(
+        testset_unseen = ZSData(**zs_kwargs(args), 
             root=args.data_path, subset='test', gzsl=True, seen=False)
         test_loader_unseen = torch.utils.data.DataLoader(
             testset_unseen, batch_size=args.batch_size, shuffle=False,
             num_workers=0, pin_memory=False)
 
-        testset_seen = ZSData(
+        testset_seen = ZSData(**zs_kwargs(args), 
             root=args.data_path, subset='test', gzsl=True, seen=True)
 
         test_loader_seen = torch.utils.data.DataLoader(
             testset_seen, batch_size=args.batch_size, shuffle=False,
             num_workers=0, pin_memory=False)
     else:
-        testset = ZSData(root=args.data_path, subset='test',
+        testset = ZSData(**zs_kwargs(args), root=args.data_path, subset='test',
                          gzsl=False)
         test_loader = torch.utils.data.DataLoader(
             testset, batch_size=args.batch_size, shuffle=False,
             num_workers=args.num_workers, pin_memory=True)
 
-    criterion = nn.BCEWithLogitsLoss().to(device)
+    criterion = (nn.BCELoss() if args.loss == 'bce' else nn.BCEWithLogitsLoss()).to(device)
     optimizer = torch.optim.Adam(param_group, args.lr)
 
     for epoch in range(args.start_epoch, args.epochs):
@@ -230,6 +258,13 @@ def run_training(args):
         logging.info("** Best ZSL accuracy = {:.4f}".format(best_prec1))
 
 
+def class_table(dataset, device):
+    """lite data path: one row per candidate class, in task_list order (== the per-sample lists of the default path)."""
+    if not getattr(dataset, 'lite', False):
+        return None
+    return torch.as_tensor(dataset.att[dataset.task_list]).float().to(device)
+
+
 def weighted_mse_loss(input, target, weight):
     return (torch.sum(weight * (input - target) ** 2, 1) / weight.sum(1)).mean()
 
@@ -242,6 +277,7 @@ def train(args, train_loader, model, criterion, optimizer, epoch):
     losses_dist = AverageMeter()
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    table = class_table(train_loader.dataset, device)
     model.train()
     end = time.time()
     with tqdm(total=len(train_loader), ascii=True, desc='train') as t:
@@ -265,8 +301,11 @@ def train(args, train_loader, model, criterion, optimizer, epoch):
             input_rep = input_rep.contiguous().view(-1, size[1])
 
             # select all the embeddings used in the current batch
-            task_emb = torch.stack([task_embs[j.item()][0].float().to(device)
-                                    for j in unique_lab_batch], 0)
+            if table is not None:
+                task_emb = table[unique_lab_batch.to(device)]
+            else:
+                task_emb = torch.stack([task_embs[j.item()][0].float().to(device)
+                                        for j in unique_lab_batch], 0)
             task_emb = task_emb.repeat(size[0], 1)
 
             out, decisions = model(input_rep, task_emb)
@@ -308,6 +347,7 @@ def validate(args, test_loader, model):
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
 
     ntasks = len(test_loader.dataset.task_list)
+    table = class_table(test_loader.dataset, device)
     logging.info('Evaluation: {} novel tasks'.format(ntasks))
     top1 = AverageMeter()
 
@@ -322,8 +362,11 @@ def validate(args, test_loader, model):
                     1, 1, ntasks).transpose(1, 2)
                 input_rep = input_rep.contiguous().view(-1, size[1])
 
-                task_emb = torch.stack([task_onehots[j][0].float().to(device)
-                                        for j in range(ntasks)], 0)
+                if table is not None:
+                    task_emb = table
+                else:
+                    task_emb = torch.stack([task_onehots[j][0].float().to(device)
+                                            for j in range(ntasks)], 0)
                 task_emb = task_emb.repeat(size[0], 1)
 
                 out, decisions = model(input_rep, task_emb)
@@ -362,7 +405,7 @@ def test(args):
     args.data_path = join(args.data_root, args.dataset)
     if args.gzsl:
         logging.info('Evaluating generalized zsl setting .. ')
-        testset = ZSData(
+        testset = ZSData(**zs_kwargs(args), 
             root=args.data_path, subset='test', gzsl=True, seen=False)
         test_loader = torch.utils.data.DataLoader(
             testset, batch_size=args.batch_size, shuffle=False,
@@ -370,7 +413,7 @@ def test(args):
         avg_prec1_u = validate(args, test_loader, model)
 
         logging.info('evaluating seen category ...')
-        testset = ZSData(root=args.data_path, subset='test',
+        testset = ZSData(**zs_kwargs(args), root=args.data_path, subset='test',
                          gzsl=True, seen=True)
 
         test_loader = torch.utils.data.DataLoader(
@@ -386,15 +429,14 @@ def test(args):
             avg_prec1_u, avg_prec1_s, avg_prec1_h))
     else:
         logging.info('Evaluating classic zero-shot learning setting ...')
-        testset = ZSData(
+        testset = ZSData(**zs_kwargs(args), 
             root=args.data_path, subset='test',
             gzsl=False, seen=False)
 
         test_loader = torch.utils.data.DataLoader(
             testset, batch_size=args.batch_size, shuffle=False,
             num_workers=args.num_workers, pin_memory=True)
-        avg_prec1_zsl, probs, decisions = validate(
-            args, test_loader, model)
+        avg_prec1_zsl = validate(args, test_loader, model)
         logging.info('* Summary: Classic ZSL '
                      '@top1 = {:.4f}%'.format(avg_prec1_zsl))
 

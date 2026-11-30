@@ -7,26 +7,24 @@ This repository reproduces **TAFE-Net: Task-Aware Feature Embeddings for Low Sho
 - data pipelines that rebuild the inputs from public sources (the upstream feature bundles are no longer accessible);
 - SLURM job scripts for Northeastern's Explorer cluster;
 - fixes and ablations for the zero-shot (AWA2) gap;
-- an AWA2 few-shot extension;
-- an ImageNet low-shot trainer for the paper's few-shot experiment (Sec. 4.3), which was never released.
+- an AWA2 few-shot extension.
 
 The original README, with the paper's result tables, is kept as [`README_UPSTREAM.md`](README_UPSTREAM.md).
 
 ---
 
-## 1. What is reproduced, and where it stands
+## 1. Results
 
 All numbers are single runs unless marked. "Final" is the last epoch or iteration; the released code also reports a
 "best" epoch, which it selects **on the test set**, so final is the honest number.
 
-| Experiment | Paper | Ours | Status |
-|---|---|---|---|
-| Compositional ZSL, MIT-States / StanfordVRD, 4 backbones | README table | MIT-States plain top-1 within ~0.2 of the paper on all 4 backbones; StanfordVRD r101 matches, the others 1–2.2 below | done (seed 0); features re-extracted |
-| AWA2 ZSL top-1 | 69.3 | released config 30.5 final; with fixes 53.4 final (56–61 peak) | done; gap not closed |
-| AWA2 GZSL H | 52.2 | released config 30.6 final; with fixes 47.0 final, 53.1 best-epoch (test-selected) | done |
-| AWA1, CUB, SUN, aPY (ZSL / GZSL) | README table | run with the AWA2 fixes, hyperparameters copied from AWA2 | done; run `tools/collect_results.py` |
-| AWA2 few-shot extension (K = 0–10 images per unseen class) | not in paper | see §5.4 | done |
-| ImageNet low-shot, n = 1, 2 (Table 6) | novel top-5 43.0 / 53.9 | v1 base-only n = 1: ~30 (4 trials) | v2 episodic trainer in validation |
+| Experiment | Paper | Ours |
+|---|---|---|
+| Compositional ZSL, MIT-States / StanfordVRD (ResNet-18, ResNet-101, DLA-34, DLA-102; seed 0, re-extracted features) | upstream README table | MIT-States plain top-1 within ~0.2 of the paper on all 4 backbones; StanfordVRD ResNet-101 matches, the others 1–2.2 below |
+| AWA2 ZSL top-1 | 69.3 | released config 30.5 final; with fixes 53.4 final (56–61 peak) |
+| AWA2 GZSL H | 52.2 | released config 30.6 final; with fixes 47.0 final, 53.1 best-epoch (test-selected) |
+| AWA1, CUB, SUN, aPY (ZSL / GZSL) | upstream README table | AWA2 fixes with AWA2's hyperparameters; numbers from `tools/collect_results.py` |
+| AWA2 few-shot extension (K = 0–10 images per unseen class) | not in paper | see §5.4 |
 
 The two code problems found on AWA2 are both in the released ZSL trainer and are off by default (so released behaviour
 stays reproducible): the loss applies a sigmoid twice (`--loss bce` fixes it), and image features are fed unnormalised
@@ -45,11 +43,6 @@ compositional-zs/            compositional ZSL trainer + loader
 zero-shot/
   train_zsl.py, zsl_data.py      ZSL / GZSL trainer + xlsa17 loader
   train_fewshot.py, fewshot_data.py   AWA2-style few-shot extension (K images per unseen class)
-few-shot/
-  fetch_lowshot.sh           downloads the Hariharan & Girshick low-shot benchmark files
-  extract_features.py        ResNet-10 (SGM) features of ImageNet for that benchmark
-  train_lowshot.py           ImageNet low-shot trainer, v2 (episodic, base classes only)
-  train_lowshot_v1.py        previous version (kept to reproduce earlier runs)
 slurm/                       one sbatch script per job type (see §3)
 tools/                       data fetch/upload, data checks, ESZSL baseline, calibration, result collectors, plots
 slides/                      LaTeX tables and the results deck
@@ -138,33 +131,6 @@ sbatch -J tafe-feats-vrd slurm/extract_features.sbatch stanfordvrd
 The AWA2 experiments need only steps 1–3 (xlsa17 ships its own ResNet-101 features). Step 4 is still worth running
 for its checks.
 
-### 4.2 ImageNet low-shot benchmark (few-shot experiment only)
-
-You need the benchmark files of Hariharan & Girshick (ICCV 2017), ImageNet-1K images, and their ResNet-10 checkpoint.
-
-```bash
-# benchmark files + ResNet-10 (SGM) checkpoint, on the transfer node (CC BY-NC 4.0; kept as data/lowshot/LICENSE)
-ssh $TAFE_XFER_HOST 'bash ~/tafe-net/few-shot/fetch_lowshot.sh'
-```
-
-**ImageNet** came from Kaggle, because image-net.org was unreachable from the cluster:
-1. Accept the rules of the Kaggle competition `imagenet-object-localization-challenge`.
-2. Create a Kaggle API token on the cluster. Keep it private.
-3. On the transfer node, download the competition zip (about 155 GB) to scratch. We used the Kaggle CLI from a small venv.
-
-The zip is read in place; it is never unpacked.
-
-```bash
-# features: val first (50k images, under 1 min), then train (only the 556,610 images the benchmark uses, about 6 min)
-Z=/scratch/<user>/tafe-net/imagenet/imagenet-object-localization-challenge.zip
-M=data/lowshot/models/models/checkpoints/ResNet10_sgm/89.tar
-sbatch -J tafe-lowshot-extract-val   slurm/lowshot_extract.sbatch val   $Z $M
-sbatch -J tafe-lowshot-extract-train slurm/lowshot_extract.sbatch train $Z $M     # add --dependency=afterok:<val job>
-```
-
-Output: `data/lowshot/features/ResNet10_sgm/{train,val}_{feats,labels,used}.npy`. The extractor checks that every
-image it needs was found and written once. It also checks the checkpoint's own 389-class accuracy (72.5% top-1).
-
 ---
 
 ## 5. Running experiments
@@ -246,7 +212,7 @@ task-embedding network, as in the paper). For SUN use the `-lite` configs.
 
 ### 5.3 Compositional zero-shot (MIT-States, StanfordVRD)
 
-Configs: `mit-states-{resnet-18,resnet-50,resnet-101,dla-34,dla-102}` and the matching `stanford-vrd-*`. After the
+Configs: `mit-states-{resnet-18,resnet-101,dla-34,dla-102}` and the matching `stanford-vrd-*`. After the
 features exist (§4.1):
 
 ```bash
@@ -278,7 +244,7 @@ for K in 1 2 5 10; do for S in 0 1 2; do
       slurm/train.sbatch awa2-fewshot 0 --k $K --shot-seed $S
 done; done
 
-# uniform instead of class-balanced sampling: add --balance none and a different TAG, e.g. TAG=k1-ss0-unbal
+# uniform instead of class-balanced sampling (run for K = 0 and 1): add --balance none and a different TAG, e.g. TAG=k1-ss0-unbal
 ```
 
 Check the support/query split first (CPU, no GPU): `sbatch slurm/check_fewshot.sbatch awa2`.
@@ -287,74 +253,26 @@ Summarise (mean ± std over shot seeds per K and sampling mode, final and query-
 
 Results (final epoch, mean of 3 runs):
 
-| K | Novel-only top-1 | Generalized H, balanced | Generalized H, uniform |
-|---|---|---|---|
-| 0 | 52.8 | 43.6 | 43.3 |
-| 1 | 65.7 | 14.6 | 37.8 |
-| 2 | 81.3 | 32.1 | not run |
-| 5 | 86.8 | 56.2 | not run |
-| 10 | 92.6 | 69.4 | not run |
+| K | Novel-only top-1 | Generalized H |
+|---|---|---|
+| 0 | 52.8 | 43.6 |
+| 1 | 65.7 | 14.6 |
+| 2 | 81.3 | 32.1 |
+| 5 | 86.8 | 56.2 |
+| 10 | 92.6 | 69.4 |
+
+Class-balanced sampling (the default). With uniform sampling (`--balance none`, 3 runs each), generalized H is 43.3 at
+K = 0 and 37.8 at K = 1.
 
 A single image already helps choose among the unseen classes. In the generalized setting, class-balanced sampling
-over-repeats the one or two support images and H drops at K = 1–2. Uniform sampling removes most of that drop.
-
-### 5.5 ImageNet low-shot (the paper's few-shot experiment, Table 6)
-
-Protocol, as stated in the paper:
-- n = 1 and 2 examples per novel class, five trials (`splitfile_1..5`);
-- top-5 accuracy on the novel classes and on all classes, using the benchmark's ResNet-10 SGM features;
-- the task description is the mean feature of a class's images.
-
-**Trainer v2** (`few-shot/train_lowshot.py`) uses standard episodic meta-learning:
-- **Training:** base classes only. Each iteration samples 100 base classes; n images of each form the description
-  and `--queries-per-class` other images are classified. Support and query images are always distinct.
-- **Novel support images:** never trained on; they are only the novel classes' descriptions at test time.
-
-**Trainer v1** (`train_lowshot_v1.py`) trained on the novel support images as well. At n = 1 the image to classify was
-then its own description, and novel accuracy collapsed (0.9% top-5).
-
-`--setup val` uses the benchmark's validation classes (193 base + 300 novel) for choosing settings.
-`--setup test` (196 base + 311 novel) is the reported setup. Choose settings on `val` only.
-
-```bash
-# checks without ImageNet: equivalence with the released model, a synthetic run with resume, episode sampling, speed
-sbatch --gres=gpu:1 --exclude=d1025 slurm/check_lowshot.sbatch 1000
-
-# one run: slurm/lowshot_train.sbatch <n> <trial> <seed> [trainer flags]; output outputs/lowshot/<setup>-n<N>-e<E>-s<SEED>[-<TAG>]
-F="--optim adam --lr 1e-4 --elr 1e-5 --wd 0 --iters 3000 --step 800 --eval-every 500 --queries-per-class 10"
-TAG=ep-q10 sbatch -p gpu-short --time=00:30:00 --gres=gpu:1 --exclude=d1025 \
-    -J tafe-lowshot-val-n1 slurm/lowshot_train.sbatch 1 1 0 --setup val $F
-
-# the reported set: n in {1,2} x trials 1-5 on the test setup, then summarise next to Table 6
-for n in 1 2; do for e in 1 2 3 4 5; do
-  TAG=ep-q10 sbatch -p gpu-short --time=00:30:00 --gres=gpu:1 --exclude=d1025 \
-      -J tafe-lowshot-test-n$n-e$e slurm/lowshot_train.sbatch $n $e 0 $F
-done; done
-python3 tools/collect_lowshot.py outputs/lowshot          # mean ± std over trials, final iteration, with the paper's numbers
-```
-
-A run checkpoints every 2,000 iterations. Resubmitting the same command resumes it, and the job refuses to overwrite
-a finished run. Each 3,000-iteration run takes about 4–12 minutes depending on the GPU.
-
-Choices that are ours, not the paper's (all are flags, recorded in each run's `args.json`):
-
-| Choice | Paper | Ours | Why |
-|---|---|---|---|
-| Optimiser | SGD, lr 0.1 / 0.01, ÷10 every 8k, 30k iterations | Adam 1e-4 / 1e-5, 3,000 iterations, ÷10 every 800 | the paper's SGD diverges (NaN within ~15 iterations) with this model; longer training did not help on validation |
-| Training classes | not stated | base only | the paper describes novel examples as "provided at inference time"; standard for this kind of method |
-| Weight decay | not stated (H&G: 1e-3) | 0 with Adam | the setting that trained on validation |
-| Base-class test description | not stated | mean of all its images | "hundreds of examples from the base classes" at inference |
-
-Results so far: v1 base-only, n = 1, test setup, 4 trials reached top-5 novel 29.3–32.2 and all 51.4–52.7
-(paper 43.0 / 55.7). The v2 trainer is being validated before its test set is run.
+over-repeats the one or two support images and H drops at K = 1–2. Uniform sampling removes most of that drop at K = 1.
 
 ---
 
 ## 6. Plots and tables
 
 - `python3 -I tools/extract_curves.py outputs <out.json>`: per-epoch and per-iteration curves from all logs (AWA2 ZSL,
-  GZSL, calibration, few-shot, ImageNet low-shot) in one JSON file for plotting.
-- `slides/tables.tex`, `slides/deck.tex`: LaTeX result tables and the results deck.
+  GZSL, calibration, few-shot) in one JSON file for plotting.
 
 ---
 
@@ -364,8 +282,8 @@ Results so far: v1 base-only, n = 1, test setup, 4 trials reached top-5 novel 29
   report the final epoch as the headline and show best-epoch numbers only as labelled context.
 - **Per-class accuracy:** the released code averages per-class accuracy per batch, then weights batches by size. This
   differs slightly from the exact mean (about 3.5 points lower on one AWA2 GZSL model).
-- **Seeds:** most configurations are a single seed. Differences of a few points can be noise. The few-shot runs use 3
-  support draws or seeds, and the ImageNet runs use 5 trials.
+- **Seeds:** most configurations are a single seed. Differences of a few points can be noise. The few-shot results are means
+  of 3 support draws or seeds.
 - **Features:** compositional features are re-extracted with standard ImageNet weights, not the authors' features.
 
 ## Citation
@@ -379,6 +297,3 @@ Results so far: v1 base-only, n = 1, test setup, 4 trials reached top-5 novel 29
   year={2019}
 }
 ```
-
-The low-shot benchmark files and ResNet-10 model are from Hariharan & Girshick, "Low-shot Visual Recognition by
-Shrinking and Hallucinating Features" (ICCV 2017), CC BY-NC 4.0.
